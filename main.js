@@ -149,6 +149,8 @@ class Fritzdect extends utils.Adapter {
         this.polling = undefined;
         this.switchRevision = 0;
         this.switchCommands = new Map();
+        /** stops watching the credential of config.credentialId */
+        this.unsubscribeCredential = null;
     }
 
     /**
@@ -177,6 +179,14 @@ class Fritzdect extends utils.Adapter {
             this.settings.exclude_templates = this.exclude_templates = this.config.fritz_exclude_templates;
             this.settings.exclude_routines = this.exclude_routines = this.config.fritz_exclude_routines;
             this.settings.exclude_stats = this.exclude_stats = this.config.fritz_exclude_stats;
+
+            // A credential which cannot be read does not fall back to the hidden user and password of the instance
+            let credentialFailed = false;
+            if (this.config.credentialId && !(await this.useCredential(this.config.credentialId))) {
+                this.settings.Username = '';
+                this.settings.Password = '';
+                credentialFailed = true;
+            }
 
             // The adapters config (in the instance object everything under the attribute "native") is accessible via
             // this.config:
@@ -273,7 +283,7 @@ class Fritzdect extends utils.Adapter {
                         this.log.error(`error getting system.config ${err}`);
                     }
                 });
-            } else {
+            } else if (!credentialFailed) {
                 this.log.error(
                     '*** Adapter running, but doing nothing, credentials missing in Adaptper Settings !!!  ***',
                 );
@@ -308,6 +318,41 @@ class Fritzdect extends utils.Adapter {
         }
     }
 
+    /**
+     * Takes user and password from the central credential storage of the admin ("Settings -> Credentials")
+     * instead of the instance configuration. The credential is watched before it is read, so the instance
+     * restarts when it is changed, deleted or created later.
+     *
+     * @param {string} id - ID of the credential, e.g. system.credentials.fritzbox
+     * @returns {Promise<boolean>} false if the credential cannot be used - the error is logged
+     */
+    async useCredential(id) {
+        try {
+            this.unsubscribeCredential = await utils.Credentials.subscribeCredentials(this, id, (_id, changed) => {
+                this.log.info(`The credential "${id}" was ${changed ? 'changed' : 'deleted'} - restarting`);
+                this.restart();
+            });
+            const credential = await utils.Credentials.getCredentials(this, id);
+            const { login, password } = credential.values;
+            if (typeof login !== 'string' || login === '' || typeof password !== 'string' || password === '') {
+                this.log.error(
+                    `*** Adapter running, but doing nothing: the credential "${id}" has no login and password. Select a credential with login and password ***`,
+                );
+                return false;
+            }
+            this.settings.Username = login;
+            this.settings.Password = password;
+            this.log.debug(`using user and password of the credential "${id}"`);
+            return true;
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.log.error(
+                `*** Adapter running, but doing nothing: cannot read the credential "${id}": ${message.replace(/\.+$/, '')}. Select another credential or clear the field to use user and password of the instance ***`,
+            );
+            return false;
+        }
+    }
+
     createFritzClient() {
         const { Username, Password, Url, options } = this.settings;
         return new Fritz(Username, Password, Url || '', options);
@@ -325,6 +370,10 @@ class Fritzdect extends utils.Adapter {
             // clearTimeout(timeout2);
             // ...
             // clearInterval(interval1);
+            if (this.unsubscribeCredential) {
+                this.unsubscribeCredential().catch(() => {});
+                this.unsubscribeCredential = null;
+            }
             if (this.polling) {
                 this.clearInterval(this.polling);
                 this.polling = undefined;
